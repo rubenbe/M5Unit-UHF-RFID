@@ -1,5 +1,5 @@
 substitutions:
-  device_id: "02"  # Change to "01" or "02" to switch devices
+  device_id: "01"  # Change to "01" or "02" to switch devices
 
 esphome:
   name: rfid${device_id}
@@ -11,19 +11,19 @@ esphome:
     - src/my_helpers.h
     - src/my_helpers.cpp
 
-#globals:
-#  - id: old_red
-#    type: float
-#    initial_value: '0.0'
-#  - id: old_green
-#    type: float
-#    initial_value: '0.0'
-#  - id: old_blue
-#    type: float
-#    initial_value: '0.0'
-#  - id: old_brightness
-#    type: float
-#    initial_value: '0.0'
+globals:
+  - id: status_red
+    type: float
+    initial_value: '1.0'
+  - id: status_green
+    type: float
+    initial_value: '0.0'
+  - id: status_blue
+    type: float
+    initial_value: '0.0'
+  - id: status_brightness
+    type: float
+    initial_value: '0.5'
 
 
 
@@ -57,6 +57,15 @@ mqtt:
   client_id: rfid${device_id}
   on_connect:
     then:
+      - globals.set:
+          id: status_red
+          value: '0.0'
+      - globals.set:
+          id: status_green
+          value: '1.0'
+      - globals.set:
+          id: status_blue
+          value: '0.0'
       - light.turn_on:
           id: fastled_light
           red: 0%
@@ -66,6 +75,15 @@ mqtt:
           transition_length: 0.5s
   on_disconnect:
     then:
+      - globals.set:
+          id: status_red
+          value: '1.0'
+      - globals.set:
+          id: status_green
+          value: '0.0'
+      - globals.set:
+          id: status_blue
+          value: '0.0'
       - light.turn_on:
           id: fastled_light
           red: 100%
@@ -153,32 +171,22 @@ output:
 script:
   - id: flash_led_white
     then:
-      # Store current LED color
-      #- lambda: |-
-      #    auto light = id(fastled_light);
-      #    id(old_red) = light->remote_values.get_red();
-      #    id(old_green) = light->remote_values.get_green();
-      #    id(old_blue) = light->remote_values.get_blue();
-      #    id(old_brightness) = light->remote_values.get_brightness();
-      
-      - repeat:
-          count: 1
-          then:
-            - light.turn_on:
-                id: fastled_light
-                red: 100%
-                green: 100%
-                blue: 100%
-                brightness: 100%
-                transition_length: 0s
-            - delay: 50ms
-            - light.turn_off:
-                id: fastled_light
-                transition_length: 0s
-      # Restore original color
-      #- lambda: |-
-      #    auto light = id(fastled_light);
-      #    light->make_call().set_red(id(old_red)).set_green(id(old_green)).set_blue(id(old_blue)).set_brightness(id(old_brightness)).perform();
+      - light.turn_on:
+          id: fastled_light
+          red: 100%
+          green: 100%
+          blue: 100%
+          brightness: 100%
+          transition_length: 0s
+      - delay: 50ms
+      - lambda: |-
+          auto call = id(fastled_light).make_call();
+          call.set_red(id(status_red));
+          call.set_green(id(status_green));
+          call.set_blue(id(status_blue));
+          call.set_brightness(id(status_brightness));
+          call.set_transition_length(0);
+          call.perform();
 
   - id: melody
     then:
