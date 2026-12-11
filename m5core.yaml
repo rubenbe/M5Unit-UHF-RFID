@@ -88,9 +88,6 @@ logger:
     sensor: INFO
     text_sensor: INFO
 
-
-api:
-
 ota:
   - platform: esphome
     password: !secret ota_password
