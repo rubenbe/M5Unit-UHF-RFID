@@ -3,13 +3,6 @@ substitutions:
 
 esphome:
   name: rfid${device_id}
-  includes:
-    - src/RFID_command.h
-    - M5RFID.h
-    - src/RFID_command.cpp
-    - src/RFID_command_basics.cpp
-    - src/my_helpers.h
-    - src/my_helpers.cpp
 
 globals:
   - id: status_red
@@ -141,10 +134,19 @@ external_components:
       path: esphome/components
     components: [m5rfid]
 
+uart:
+  id: rfid_uart
+  tx_pin: GPIO26
+  rx_pin: GPIO32
+  baud_rate: 115200
+  # Tags keep arriving while something else holds up the main loop (about 180ms fits)
+  rx_buffer_size: 2048
+
 text_sensor:
   - platform: m5rfid
     name: "${device_id}"
     id: m5rfid_sensor
+    uart_id: rfid_uart
     on_value:
       then:
         - script.execute: flash_led_white

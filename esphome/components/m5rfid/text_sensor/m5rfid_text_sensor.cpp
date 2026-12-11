@@ -1,162 +1,219 @@
-#include "my_helpers.h"
 #include "m5rfid_text_sensor.h"
+#include "esphome/core/hal.h"
 #include "esphome/core/log.h"
-#include "esphome/core/application.h"
-
-// Include the RFID command headers
-// The YAML includes will make these available
-#include "src/RFID_command.h"
+#include <cinttypes>
 
 namespace esphome {
 namespace m5rfid {
 
 static const char *const TAG = "m5rfid.text_sensor";
 
-// Global instances (matching M5RFID.h structure)
-UHF_RFID RFID;
-CardpropertiesInfo card;
-ManyInfo cards;
+static const uint8_t TYPE_RESPONSE = 0x01;
+static const uint8_t TYPE_NOTIFICATION = 0x02;
+
+static const uint8_t CMD_MODULE_INFO = 0x03;
+static const uint8_t CMD_GET_REGION = 0x08;
+static const uint8_t CMD_SINGLE_POLL = 0x22;
+static const uint8_t CMD_MULTI_POLL = 0x27;
+static const uint8_t CMD_STOP_POLL = 0x28;
+static const uint8_t CMD_ERROR = 0xFF;
+
+static const uint8_t INFO_SOFTWARE_VERSION = 0x01;
+static const uint8_t ERROR_NO_TAG = 0x15;
+
+// The reader takes a moment to boot when it is powered up together with us
+static const uint32_t READER_BOOT_MS = 500;
+static const uint32_t STARTUP_STEP_MS = 200;
+
+// Multiple polling runs a finite number of rounds (about 30 ms each). It is renewed long before they
+// run out. The count is kept low because the reader carries on by itself if we reset.
+static const uint16_t POLL_ROUNDS = 128;
+static const uint32_t POLL_RENEW_MS = 500;
+
+// Every round produces a frame, even an empty one, so silence means the reader is gone
+static const uint32_t LINK_TIMEOUT_MS = 5000;
+
+static const size_t MAX_BYTES_PER_LOOP = 512;
+
+// Tag notification: RSSI (1), PC (2), EPC, CRC (2). Only 96 bit EPCs are reported.
+static const size_t EPC_BYTES = 12;
+static const size_t EPC_OFFSET = 3;
+static const size_t TAG_PARAM_BYTES = EPC_BYTES + 5;
+
+static const uint32_t CLEANUP_INTERVAL_MS = 1000;
 
 void M5RFIDTextSensor::setup() {
-  ESP_LOGCONFIG(TAG, "Setting up M5RFID Text Sensor...");
-  
-  scanstate_ = 0;
-  ESP_LOGD(TAG, "Starting setup");
-  RFID._debug = 1;
-  Serial2.begin(115200, SERIAL_8N1, rx_pin_, tx_pin_);
-
-  // Initial delay to let Serial2 stabilize
-  delay(100);
-
-  ESP_LOGD(TAG, "Querying manufacturer...");
-  ESP_LOGD(TAG, "Manufacturer: %s", RFID.Inquire_manufacturer().c_str());
-  delay(100);  // yield to FreeRTOS
-  RFID.Readcallback();
-  RFID.clean_data();
-
-  // Prompted to connect to UHF_RFID 提示连接UHF_RFID
-  ESP_LOGI(TAG, "Please connect UHF_RFID to Port C");
-
-  // Check UHF_RFID connection
-  String soft_version = RFID.Query_software_version();
-  int retry_count = 0;
-  while (soft_version.indexOf("V2.3.5") == -1 && retry_count < 10) {
-    RFID.clean_data();
-    delay(300);  // yield to FreeRTOS (was 2x RFID.Delay(150))
-    soft_version = RFID.Query_software_version();
-    retry_count++;
-  }
-
-  if (soft_version.indexOf("V2.3.5") != -1) {
-    ESP_LOGI(TAG, "UHF_RFID connected successfully");
-    // The prompt will be RFID card close 提示将RFID卡靠近
-    ESP_LOGI(TAG, "Please approach the RFID card you need to use");
-  } else {
-    ESP_LOGW(TAG, "UHF_RFID connection verification failed");
-  }
-  // Configure region: 0x03 = EU (865.1-868 MHz), 0x04 = China 800MHz
-  //ESP_LOGI(TAG, "Configuring region...");
-  //String result = RFID.Set_up_work_area(0x03);  // EU
-  //if (result.length() > 0) {
-  //  ESP_LOGI(TAG, "Work area set: %s", result.c_str());
-  //} else {
-  //  ESP_LOGW(TAG, "Failed to set work area");
-  //}
-  //delay(50);  // yield to FreeRTOS
-
-  // Verify settings (only during setup, not in update loop!)
-  ReadInfo info = RFID.Read_working_area();
-  ESP_LOGI(TAG, "Region code: %s", info.Region.c_str());
-
-  setup_complete_ = true;
-  ESP_LOGI(TAG, "Setup complete");
+  const uint32_t now = millis();
+  this->last_frame_ms_ = now;
+  this->last_command_ms_ = now;
+  this->command_delay_ms_ = READER_BOOT_MS;
 }
-void M5RFIDTextSensor::update() {
-  // Don't run until setup is complete
-  if (!setup_complete_) {
-    return;
+
+void M5RFIDTextSensor::loop() {
+  this->read_frames_();
+
+  const uint32_t now = millis();
+  this->check_link_(now);
+  if (now - this->last_command_ms_ >= this->command_delay_ms_)
+    this->send_next_command_(now);
+  if (now - this->last_cleanup_ms_ >= CLEANUP_INTERVAL_MS) {
+    this->last_cleanup_ms_ = now;
+    this->cleanup_old_tags_(now);
+    const uint32_t discarded = this->parser_.take_discarded();
+    if (discarded > 0)
+      ESP_LOGD(TAG, "Skipped %" PRIu32 " invalid bytes from the reader", discarded);
   }
+}
 
-  // Cleanup old tags periodically
-  cleanup_old_tags();
-
-  // Burst polling: do multiple rapid polls to catch all tags in range
-  for (uint8_t i = 0; i < burst_poll_cycles_; i++) {
-    // Use the non-split version for burst mode - it's synchronous but fast
-    card = RFID.A_single_poll_of_instructions();
-
-    if (card._ERROR.length() == 0 && card._EPC.length() == 24) {
-      std::string epc(card._EPC.c_str());
-      int8_t rssi = MyHelper::convert_rssi(card._RSSI.c_str());
-
-      if (should_report_tag(epc, rssi)) {
-        ESP_LOGI(TAG, "Tag detected - RSSI: %d dBm, EPC: %s", rssi, epc.c_str());
-        this->publish_state(MyHelper::format_csv(card._EPC.c_str(), rssi));
-      }
-    }
-    RFID.clean_data();
-
-    // Yield to FreeRTOS between polls (prevents watchdog/queue issues)
-    if (i < burst_poll_cycles_ - 1) {
-      delay(1);  // delay(1) yields to scheduler, unlike RFID.Delay()
+void M5RFIDTextSensor::read_frames_() {
+  Frame frame;
+  // Frames may be left over from the previous loop, see below
+  while (this->parser_.next(frame)) {
+    if (this->handle_frame_(frame))
+      return;
+  }
+  for (size_t i = 0; i < MAX_BYTES_PER_LOOP && this->available() > 0; i++) {
+    uint8_t byte;
+    if (!this->read_byte(&byte))
+      return;
+    this->parser_.push(byte);
+    while (this->parser_.next(frame)) {
+      // Publishing runs the on_value automations, which can be slow. Do one per loop so that a group
+      // of tags doesn't hold up everything else; the rest waits in the UART buffer.
+      if (this->handle_frame_(frame))
+        return;
     }
   }
 }
 
-bool M5RFIDTextSensor::should_report_tag(const std::string &epc, int8_t rssi) {
-  uint32_t now = millis();
-
-  auto it = seen_tags_.find(epc);
-  if (it == seen_tags_.end()) {
-    // New tag - add to map and report
-    TagInfo info;
-    info.epc = epc;
-    info.rssi = rssi;
-    info.first_seen = now;
-    info.last_seen = now;
-    seen_tags_[epc] = info;
-    return true;
+bool M5RFIDTextSensor::handle_frame_(const Frame &frame) {
+  this->last_frame_ms_ = millis();
+  if (!this->link_up_) {
+    this->link_up_ = true;
+    this->status_clear_warning();
+    ESP_LOGI(TAG, "Reader connected");
   }
 
-  // Existing tag - check if enough time has passed
-  TagInfo &info = it->second;
-  if (now - info.last_seen >= dedup_timeout_ms_) {
-    // Enough time passed, report again
-    info.rssi = rssi;
-    info.first_seen = now;
-    info.last_seen = now;
-    return true;
-  }
+  if (frame.type == TYPE_NOTIFICATION && (frame.command == CMD_SINGLE_POLL || frame.command == CMD_MULTI_POLL))
+    return this->handle_tag_(frame);
 
-  // Update last_seen but don't report (dedup)
-  info.last_seen = now;
-  info.rssi = rssi;  // Keep latest RSSI
+  if (frame.type != TYPE_RESPONSE || frame.length == 0)
+    return false;
+
+  switch (frame.command) {
+    case CMD_MODULE_INFO:
+      ESP_LOGI(TAG, "Reader version: %.*s", (int) (frame.length - 1), (const char *) frame.param + 1);
+      break;
+    case CMD_GET_REGION:
+      ESP_LOGI(TAG, "Region code: %02x", frame.param[0]);
+      break;
+    case CMD_ERROR:
+      if (frame.param[0] != ERROR_NO_TAG)
+        ESP_LOGD(TAG, "Reader error 0x%02X", frame.param[0]);
+      break;
+  }
   return false;
 }
 
-void M5RFIDTextSensor::cleanup_old_tags() {
-  uint32_t now = millis();
-  // Remove tags not seen for 10x the dedup timeout (10 seconds by default)
-  uint32_t cleanup_threshold = dedup_timeout_ms_ * 10;
+bool M5RFIDTextSensor::handle_tag_(const Frame &frame) {
+  if (frame.length != TAG_PARAM_BYTES) {
+    ESP_LOGV(TAG, "Ignoring tag without a 96 bit EPC");
+    return false;
+  }
 
-  for (auto it = seen_tags_.begin(); it != seen_tags_.end();) {
-    if (now - it->second.last_seen > cleanup_threshold) {
-      ESP_LOGD(TAG, "Cleanup: removing stale tag %s", it->first.c_str());
-      it = seen_tags_.erase(it);
+  // Lowercase: runners.csv and the MQTT consumers match on the exact string
+  static const char HEX_DIGITS[] = "0123456789abcdef";
+  std::string epc;
+  epc.reserve(EPC_BYTES * 2);
+  for (size_t i = 0; i < EPC_BYTES; i++) {
+    const uint8_t byte = frame.param[EPC_OFFSET + i];
+    epc += HEX_DIGITS[byte >> 4];
+    epc += HEX_DIGITS[byte & 0x0F];
+  }
+  if (!this->should_report_tag_(epc))
+    return false;
+
+  const int rssi = static_cast<int8_t>(frame.param[0]);
+  ESP_LOGI(TAG, "Tag detected - RSSI: %d dBm, EPC: %s", rssi, epc.c_str());
+  this->publish_state(epc + "," + std::to_string(rssi));
+  return true;
+}
+
+void M5RFIDTextSensor::send_next_command_(uint32_t now) {
+  this->last_command_ms_ = now;
+  this->command_delay_ms_ = STARTUP_STEP_MS;
+  switch (this->startup_step_) {
+    case 0:
+      // The reader may still be polling from before a reset and ignores queries while it does
+      this->send_command_(CMD_STOP_POLL);
+      this->startup_step_++;
+      break;
+    case 1:
+      this->send_command_(CMD_MODULE_INFO, &INFO_SOFTWARE_VERSION, 1);
+      this->startup_step_++;
+      break;
+    case 2:
+      this->send_command_(CMD_GET_REGION);
+      this->startup_step_++;
+      break;
+    default: {
+      const uint8_t param[] = {0x22, POLL_ROUNDS >> 8, POLL_ROUNDS & 0xFF};
+      this->send_command_(CMD_MULTI_POLL, param, sizeof(param));
+      this->command_delay_ms_ = POLL_RENEW_MS;
+      break;
+    }
+  }
+}
+
+void M5RFIDTextSensor::send_command_(uint8_t command, const uint8_t *param, size_t len) {
+  uint8_t frame[FRAME_OVERHEAD + 3];
+  if (len > sizeof(frame) - FRAME_OVERHEAD)
+    return;
+  this->write_array(frame, build_command(frame, command, param, len));
+}
+
+void M5RFIDTextSensor::check_link_(uint32_t now) {
+  if (now - this->last_frame_ms_ < LINK_TIMEOUT_MS)
+    return;
+  ESP_LOGW(TAG, "No answer from the reader, check that it is connected");
+  this->status_set_warning();
+  this->link_up_ = false;
+  this->last_frame_ms_ = now;
+  this->startup_step_ = 0;
+}
+
+bool M5RFIDTextSensor::should_report_tag_(const std::string &epc) {
+  const uint32_t now = millis();
+  auto result = this->seen_tags_.emplace(epc, now);
+  if (result.second)
+    return true;
+  uint32_t &last_seen = result.first->second;
+  const bool report = now - last_seen >= this->dedup_timeout_ms_;
+  last_seen = now;
+  return report;
+}
+
+void M5RFIDTextSensor::cleanup_old_tags_(uint32_t now) {
+  for (auto it = this->seen_tags_.begin(); it != this->seen_tags_.end();) {
+    if (now - it->second > this->dedup_timeout_ms_ * 10) {
+      it = this->seen_tags_.erase(it);
     } else {
       ++it;
     }
   }
 }
 
+void M5RFIDTextSensor::on_shutdown() {
+  // Otherwise the reader keeps transmitting for a few seconds after we reset or go to sleep
+  this->send_command_(CMD_STOP_POLL);
+  this->flush();
+}
+
 void M5RFIDTextSensor::dump_config() {
-  ESP_LOGCONFIG(TAG, "M5RFID Text Sensor:");
-  ESP_LOGCONFIG(TAG, "  RX pin: %d, TX pin: %d", rx_pin_, tx_pin_);
-  ESP_LOGCONFIG(TAG, "  Burst poll cycles: %d", burst_poll_cycles_);
-  ESP_LOGCONFIG(TAG, "  Dedup timeout: %d ms", dedup_timeout_ms_);
-  LOG_TEXT_SENSOR("  ", "EPC", this);
+  LOG_TEXT_SENSOR("", "M5RFID Text Sensor", this);
+  ESP_LOGCONFIG(TAG, "  Dedup timeout: %" PRIu32 " ms", this->dedup_timeout_ms_);
+  this->check_uart_settings(115200);
 }
 
 }  // namespace m5rfid
 }  // namespace esphome
-//

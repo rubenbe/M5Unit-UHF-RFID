@@ -59,6 +59,7 @@ rebuild: clean compile
 # Run C++ helper tests
 test:
     g++ src/my_helpers.cpp -DTEST && ./a.out
+    g++ -Wall -Wextra tests/frame_parser_test.cpp -o ./a.out && ./a.out
 
 # Show firmware size
 size: compile

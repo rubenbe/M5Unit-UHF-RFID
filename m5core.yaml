@@ -3,12 +3,6 @@ esphome:
   friendly_name: "Reader 03"
   min_version: 2025.12.0
   includes:
-    - src/RFID_command.h
-    - M5RFID.h
-    - src/RFID_command.cpp
-    - src/RFID_command_basics.cpp
-    - src/my_helpers.h
-    - src/my_helpers.cpp
     - sd_helper.h
   on_boot:
     - priority: 600
@@ -289,6 +283,14 @@ script:
       - deep_sleep.enter: deep_sleep_ctrl
 
 
+uart:
+  id: rfid_uart
+  tx_pin: GPIO32
+  rx_pin: GPIO33
+  baud_rate: 115200
+  # Tags keep arriving while something else holds up the main loop (about 180ms fits)
+  rx_buffer_size: 2048
+
 text_sensor:
   - platform: template
     name: "Battery Mode"
@@ -297,8 +299,7 @@ text_sensor:
   - platform: m5rfid
     name: "RFID"
     id: m5rfid_sensor
-    rx_pin: 33
-    tx_pin: 32
+    uart_id: rfid_uart
     on_value:
       then:
         - if:
