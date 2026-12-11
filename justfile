@@ -15,7 +15,7 @@ image := "docker.io/esphome/esphome"
 device := env("ESPHOME_DEVICE", "/dev/ttyUSB0")
 
 # Common podman options
-podman_opts := "-it --rm --security-opt label=disable --userns=host -v $PWD:/config:z"
+podman_opts := "-it --rm --security-opt label=disable --userns=host --group-add keep-groups -v $PWD:/config:z"
 
 # Compile the firmware (no upload)
 compile: _check-target
