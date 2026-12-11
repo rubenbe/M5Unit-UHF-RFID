@@ -20,6 +20,13 @@ esphome:
             id(axp_raw).read_byte(0x22, &reg22);
             id(axp_raw).write_byte(0x22, (reg22 | 0x02) & ~0x01);
             ESP_LOGI("axp", "Long press shutdown enabled (reg 0x22: 0x%02X -> 0x%02X)", reg22, (reg22 | 0x02) & ~0x01);
+
+            // Enable ALDO3 = 3.3V: powers the internal speaker amp (NS4168)
+            id(axp_raw).write_byte(0x94, 28);  // 0.5V + 28 * 0.1V = 3.3V
+            uint8_t reg90;
+            id(axp_raw).read_byte(0x90, &reg90);
+            id(axp_raw).write_byte(0x90, reg90 | 0x04);
+            ESP_LOGI("axp", "Speaker power ALDO3 enabled (reg 0x90: 0x%02X -> 0x%02X)", reg90, reg90 | 0x04);
         - light.turn_on:
             id: backlight_light
             brightness: !lambda return id(saved_brightness);
@@ -258,15 +265,8 @@ script:
   - id: melody
     mode: restart
     then:
-      - output.turn_on: buzzer
-      - output.ledc.set_frequency:
-          id: buzzer
-          frequency: "4000Hz"
-      - output.set_level:
-          id: buzzer
-          level: "50%"
-      - delay: 50ms
-      - output.turn_off: buzzer
+      # Short ~3.9 kHz beep (b7) of ~50 ms on the internal speaker
+      - rtttl.play: "beep:d=16,o=7,b=300:b"
 
   - id: power_off
     mode: single
@@ -401,10 +401,25 @@ binary_sensor:
     entity_category: diagnostic
 
 
+i2s_audio:
+  - id: i2s_spk
+    i2s_bclk_pin: GPIO12
+    i2s_lrclk_pin: GPIO0
+
+speaker:
+  - platform: i2s_audio
+    id: int_speaker
+    i2s_audio_id: i2s_spk
+    i2s_dout_pin: GPIO2
+    dac_type: external
+    channel: mono
+
+rtttl:
+  id: beeper
+  speaker: int_speaker
+  gain: 0.6
+
 output:
-  - platform: ledc
-    pin: GPIO19
-    id: buzzer
   - platform: template
     id: backlight_out
     type: float
@@ -488,12 +503,9 @@ touchscreen:
               }
             }
 
-            // TouchB (middle button) - power off
-            if (x >= 107 && x <= 213 && y >= 232) {
-              id(last_pwr_ms) = now;
-              ESP_LOGW("pwr", "TouchB detected (x=%d y=%d) -> power_off()", x, y);
-              id(power_off).execute();
-            }
+            // TouchB (middle button) - disabled (was power off; too easy to hit
+            // accidentally, and deep sleep wipes the tag list). Use the side
+            // power button (long press) to power off instead.
 
             // TouchC (right button) - toggle settings page
             if (x > 213 && y >= 232) {
