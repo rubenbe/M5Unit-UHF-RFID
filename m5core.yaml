@@ -1,9 +1,13 @@
 esphome:
   name: reader03
   friendly_name: "Reader 03"
-  min_version: 2025.12.0
+  min_version: 2026.11.0
   includes:
     - sd_helper.h
+  libraries:
+    # XPowersLib (axp2101 component) needs Arduino Wire, which ESPHome
+    # no longer builds unless a component asks for it
+    - Wire
   on_boot:
     - priority: 600
       then:
@@ -46,7 +50,8 @@ esphome:
               SdCsvHandler(const char *url, const char *sd, const char *fn)
                 : url_path(url), sd_path(sd), filename(fn) {}
               bool canHandle(esphome::web_server_idf::AsyncWebServerRequest *request) const override {
-                return request->url() == url_path;
+                char url_buf[esphome::web_server_idf::AsyncWebServerRequest::URL_BUF_SIZE];
+                return request->url_to(url_buf) == url_path;
               }
               void handleRequest(esphome::web_server_idf::AsyncWebServerRequest *request) override {
                 if (!sd_ready) {
@@ -78,6 +83,16 @@ esp32:
   board: m5stack-core2
   framework:
     type: arduino
+    advanced:
+      # The SD card code (sd_helper.h) uses FAT over SPI; ESPHome leaves
+      # these ESP-IDF parts out of the build by default
+      include_builtin_idf_components:
+        - fatfs
+        - sdmmc
+        - esp_driver_sdmmc
+        - esp_driver_sdspi
+        - wear_levelling
+      disable_fatfs: false
 
 psram:
   mode: quad
@@ -413,6 +428,9 @@ speaker:
     i2s_dout_pin: GPIO2
     dac_type: external
     channel: mono
+    # Keep the I2S channel between beeps: rebuilding it after every beep
+    # made the amp click at the end of each beep
+    keep_alive: true
 
 rtttl:
   id: beeper
